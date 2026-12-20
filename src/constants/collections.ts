@@ -89,6 +89,7 @@ export const TAGS = [
   'VNC',
   'concurrency',
   'performance',
+  'reactive',
 ] as const;
 
 /** adjust this later */

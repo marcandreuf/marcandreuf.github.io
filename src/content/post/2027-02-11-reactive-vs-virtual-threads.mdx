@@ -1,0 +1,155 @@
+---
+title: Do Virtual Threads Replace Reactive Programming?
+description: Reactive frameworks solved a real problem with a high price. Virtual threads solve the same problem in plain blocking Java. What is left for reactive, and when should you still choose it?
+publishDate: 2027-02-11
+updatedDate: 2027-02-11
+tags:
+  - JAVA
+  - concurrency
+  - reactive
+  - architecture
+  - best practices
+category: Article
+toc: true
+draft: true
+---
+
+{/* DRAFT. Editor notes are MDX comments like this one and do not render. Remove them before publishing.
+    Open: hero image (decide once the post is written; the site default is used meanwhile).
+    The experiments suggested in the TODO notes are for you to write, kata style. No code for them was written. */}
+
+In [a previous post](/blog/2026-12-22-virtual-thread-pinning-jdk24/) I looked at how one piece of virtual-thread advice expired in JDK 24. This post is about a bigger question that kept coming up while I was working through the virtual threads stage of my [Java katas](https://github.com/marcandreuf/java-katas): if a blocking call no longer costs an operating system thread, what is reactive programming for?
+
+For years, the answer to "how do I handle ten thousand concurrent requests in Java?" was: go reactive. Use Project Reactor, RxJava or Spring WebFlux, and stop blocking threads. Since JDK 21 there is another answer, and it looks like the code we wrote before reactive existed.
+
+I want to understand both well enough to choose between them on a real system, not by slogan. So this post covers why reactive happened, what it cost, what virtual threads change, and what reactive still does better.
+
+## Why Reactive Happened
+
+The problem was never that blocking code is wrong. It is that blocking code was expensive.
+
+[JEP 444](https://openjdk.org/jeps/444) frames it with Little's Law: to handle more requests per second at the same latency, you need more requests in flight at the same time. In the thread-per-request style, each request in flight holds a thread, and each Java thread was a wrapper around an operating system thread. Those are costly, so you run out of threads long before you run out of CPU or network.
+
+Reactive frameworks fixed that by not holding a thread while waiting. A request is broken into stages, and a thread only runs a stage when there is something to compute. A handful of threads can then serve thousands of requests.
+
+Reactive also brought something more than scalability. [Reactive Streams](https://www.reactive-streams.org/) is "a standard for asynchronous stream processing with non-blocking back pressure", and since JDK 9 the same interfaces live in the JDK as `java.util.concurrent.Flow`. **Back pressure** means a slow consumer can tell a fast producer to slow down, instead of buffering until memory runs out. Keep that in mind, because it is the part virtual threads do not replace.
+
+## What It Cost
+
+JEP 444 is unusually direct about the price. In the asynchronous style, developers "forsake the language's basic sequential composition operators, such as loops and try/catch blocks." Each stage may run on a different thread, so "stack traces provide no usable context, debuggers cannot step through request-handling logic, and profilers cannot associate an operation's cost with its caller."
+
+Here is a small example. Load an order and its customer, and build a view of both:
+
+```java
+Mono<OrderView> view(String orderId) {
+    return orders.findById(orderId)
+        .flatMap(order -> customers.findById(order.customerId())
+            .map(customer -> new OrderView(order, customer)));
+}
+```
+
+And the same thing in blocking style:
+
+```java
+OrderView view(String orderId) {
+    Order order = orders.findById(orderId);
+    Customer customer = customers.findById(order.customerId());
+    return new OrderView(order, customer);
+}
+```
+
+The reactive version is not hard to read on its own. The cost shows up at scale: every method that touches I/O returns a `Mono` or a `Flux`, every library in the call path has to be non-blocking, and a single blocking call in the wrong place stalls an event loop that many requests share. Errors, retries, timeouts and conditional logic all move into operators instead of plain Java.
+
+{/* TODO Marc: one honest paragraph from your own experience with reactive code would land this section. A debugging session, a stack trace, a review. No client names. */}
+
+## What Virtual Threads Change
+
+A virtual thread is still a `java.lang.Thread`, but it only holds an operating system thread while it runs on the CPU. When it blocks on I/O, it unmounts and frees its carrier for another virtual thread. I went through the mechanics in [the pinning post](/blog/2026-12-22-virtual-thread-pinning-jdk24/).
+
+JEP 444 describes the result as "the same scalability as the asynchronous style, except it is achieved transparently." The blocking version of `view` above, run on a virtual thread per request, scales the way the reactive version does, and you keep your stack traces, your debugger, your loops and your `try`/`catch`.
+
+Two points from the [Oracle virtual threads guide](https://docs.oracle.com/en/java/javase/26/core/virtual-threads.html) are worth repeating, because they are easy to forget:
+
+- **They are not faster threads.** "They exist to provide scale (higher throughput), not speed (lower latency)."
+- **They help the thread-per-request style, not the asynchronous style.** Code written as a `CompletableFuture` chain "won't benefit much from virtual threads", and the guide says to "avoid mixing synchronous, blocking code with asynchronous frameworks."
+
+Until JDK 24 there was one real reason for caution: blocking inside `synchronized` pinned the carrier, and many drivers and pools used `synchronized`. [JEP 491](https://openjdk.org/jeps/491) removed most of that, as the pinning post shows.
+
+The frameworks have moved too:
+
+- **Spring Boot** switches the embedded server and its task executors to virtual threads with one property, `spring.threads.virtual.enabled=true`, on Java 21 or later ([reference docs](https://docs.spring.io/spring-boot/reference/features/task-execution-and-scheduling.html)).
+- **Helidon 4** went further and [replaced its Netty-based reactive web server](https://www.infoq.com/articles/helidon-4-adopts-virtual-threads/) with one written from scratch for virtual threads, with a blocking API.
+- **Project Reactor** itself uses them. Since [reactor-core 3.6](https://spring.io/blog/2023/10/31/what-new-is-coming-in-reactor-core-3-6-0), `Schedulers.boundedElastic()`, the scheduler for wrapping blocking calls, can run each task on a new virtual thread with `-Dreactor.schedulers.defaultBoundedElasticOnVirtualThreads=true`.
+
+That last one says a lot. Even inside a reactive application, the place where blocking code has to live is now a virtual thread.
+
+{/* TODO Marc: verify the Spring Boot claim that it also sets the Reactor property when virtual threads are enabled (ReactorEnvironmentPostProcessor) before adding it here. Only secondary sources were read. */}
+
+## Where the Platform Is Going
+
+Virtual threads are one part of a larger set of changes. The other two replace things reactive frameworks provided:
+
+- **Structured concurrency** replaces `Mono.zip` and friends for running subtasks in parallel. Subtasks are forked inside a scope, the scope waits for them, and if one fails the others are cancelled. It is still a preview API, so it needs `--enable-preview`.
+- **[Scoped values](https://openjdk.org/jeps/506)** pass request context, such as a user or a trace id, down the call stack without `ThreadLocal`. In reactive code that job falls to the Reactor `Context`, because a request does not stay on one thread.
+
+Here is the example again with the two calls in parallel, first reactive, then structured:
+
+```java
+Mono<OrderView> view(String orderId) {
+    return Mono.zip(orders.findById(orderId), customers.findByOrder(orderId))
+        .map(t -> new OrderView(t.getT1(), t.getT2()));
+}
+```
+
+```java
+OrderView view(String orderId) throws Exception {
+    try (var scope = StructuredTaskScope.open()) {
+        var order = scope.fork(() -> orders.findById(orderId));
+        var customer = scope.fork(() -> customers.findByOrder(orderId));
+        scope.join();
+        return new OrderView(order.get(), customer.get());
+    }
+}
+```
+
+{/* TODO Marc: verify, against the JEP pages, which JDK each feature is in before publishing. Secondary sources say: scoped values final in JDK 25 (JEP 506); structured concurrency in its seventh preview in JDK 27 (JEP 533), which changed the exception join() throws; JEP 543 proposes finalizing it in JDK 28. The openjdk.org pages could not be read while preparing this draft.
+    Also compile the StructuredTaskScope example on the JDK you name in the post. The API has changed between previews, and the exception join() throws differs by version. */}
+
+For streams, there is also [`Gatherers.mapConcurrent`](https://openjdk.org/jeps/485), final since JDK 24. It runs a mapping function on virtual threads with a maximum concurrency, and keeps the stream's order. That covers one of the most common reasons people reached for `Flux.flatMap` with a concurrency limit.
+
+## What Reactive Still Does Better
+
+Virtual threads give you cheap concurrency. They do not give you flow control. That is the main gap, and it is where reactive is still the better tool:
+
+- **Back pressure on streams of data.** If a producer emits faster than a consumer can handle, Reactive Streams has a protocol for it. With virtual threads you build it yourself, with bounded queues and semaphores. That works, but it is your code to get right.
+- **Long-lived streams to clients.** Server-sent events, WebSockets and streaming responses map naturally to a `Flux`.
+- **Event composition.** Operators such as merging, windowing, buffering and debouncing streams of events are a vocabulary that plain blocking Java does not have.
+- **Systems that are already reactive and work.** A rewrite has a cost and a risk. If a WebFlux service is stable and the team knows it well, "virtual threads exist" is not a reason to change it.
+
+One more caution. Cheap threads make it easy to send ten thousand concurrent calls to a database that can take fifty. A thread pool used to limit that by accident. With virtual threads you limit it on purpose, and the Oracle guide recommends a semaphore for that, not a pool.
+
+{/* TODO Marc: experiment idea for the katas. Same small service twice: Spring MVC with virtual threads, and WebFlux. One slow downstream call. Compare the code, the stack trace when it fails, and the behaviour when the downstream slows down. Then add a semaphore to the virtual-thread version and see what changes. Write it up here in your words, with your numbers. */}
+
+## When to Use Each
+
+This is my current working rule, and I expect to refine it as I go:
+
+- **Request/response services that wait on I/O** (REST APIs, database calls, calls to other services): **virtual threads**, with plain blocking code. On JDK 24 or later, with up-to-date drivers.
+- **Parallel calls inside one request:** structured concurrency once it is final, or a virtual-thread executor until then.
+- **Streams of data with fast producers and slow consumers, streaming responses, event processing:** **reactive**, because back pressure and the operator vocabulary are the point.
+- **CPU-bound work:** neither. Use a platform thread pool sized to your cores, or parallel streams.
+- **An existing reactive service that works:** leave it, and use virtual threads for the blocking corners that already exist.
+
+{/* TODO Marc: this list is a starting point from the sources, not your conclusion yet. Rewrite it after the experiment. */}
+
+## So, Do They Replace Reactive?
+
+For most of what reactive was adopted for, I think yes. Most teams did not choose reactive for back pressure. They chose it because threads were expensive, and paid for it with code that was harder to write, read and debug. Virtual threads remove that reason.
+
+Ron Pressler, who leads Project Loom, put it carefully back in 2021, in [a Q&A with the Java architects](https://inside.java/2021/08/06/what-are-they-building-and-why/). Reactive programming "emerged to allow servers to better utilize their hardware for better throughput", but it "clashes with the design of the Java platform". His guess was that "many developers will prefer getting better throughput by using virtual threads", and he added: "Of course, everyone who prefers the reactive style is free to keep it."
+
+That is close to where I land. Virtual threads replace reactive as the default way to scale I/O-bound Java services. They do not replace reactive streams as a model for data that flows, and they do not remove the need to think about how much load you send downstream.
+
+{/* TODO Marc: your own conclusion goes here, after the research and the experiment. Agree, disagree or narrow the claim above. */}
+
+_If you run reactive services in production, or have moved one to virtual threads, I would like to hear how it went. Leave a comment below, or reach me on [LinkedIn](https://www.linkedin.com/in/marcandreuf) or through the [about page](/about)._
