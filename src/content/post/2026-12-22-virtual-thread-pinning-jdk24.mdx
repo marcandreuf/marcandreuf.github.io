@@ -23,7 +23,21 @@ If you picked up virtual threads around JDK 21, you probably also picked up a ru
 
 I followed that rule too. Then I ran the classic pinning demo on a current JDK, and it did not pin.
 
-This post walks through the problem first, then the theory behind it, and then what to do on your own JDK. But the bigger lesson is not really about virtual threads. **Concurrency advice is tied to a JDK version, and it can expire without anyone telling you.**
+This post starts with a short overview of virtual threads and pinning. Then it walks through the problem, the theory behind it, and what to do on your own JDK. But the bigger lesson is not really about virtual threads. **Concurrency advice is tied to a JDK version, and it can expire without anyone telling you.**
+
+## Virtual Threads and Pinning in a Nutshell
+
+Since JDK 21, Java has two kinds of threads.
+
+**Platform threads** are the threads Java always had. Each one is a thin wrapper around an operating system thread, and operating system threads are expensive. Each one reserves memory for its stack, so an application can only afford a limited number of them. That is why we have always used thread pools.
+
+**Virtual threads** are managed by the JDK itself, not by the operating system. They are cheap enough to create one per task, and [JEP 444](https://openjdk.org/jeps/444) talks about running a million of them.
+
+The idea behind them is simple. Most server code spends its time waiting: for a database, for an HTTP call, for a file. A platform thread that waits does nothing useful, but nobody else can use it either. A virtual thread that waits steps aside, and the operating system thread underneath it picks up other work. When the answer arrives, the virtual thread carries on where it left off. You write plain, blocking code, and the JDK makes it scale.
+
+**Pinning** is when that stepping aside does not happen. A pinned virtual thread waits while holding on to its operating system thread, so nothing else can run there. A few pinned threads are harmless. If enough of them pin at the same time, every operating system thread that runs virtual threads is stuck waiting, and the application stalls while the CPU sits idle.
+
+On JDK 21, the most common cause of pinning was waiting inside a `synchronized` block. That is where the advice in this post comes from.
 
 ## The Rule Everyone Learned
 
@@ -121,7 +135,7 @@ The only real signals are the release notes and the JEPs. Meanwhile, the old adv
 
 ## Carriers, Mounting and Pinning
 
-A virtual thread is a thread run by the JDK rather than by the operating system. The JDK runs it by "mounting" it on an ordinary platform thread, called its carrier. The carriers come from a small pool. By default there are as many as you have processor cores, and you can change that with `-Djdk.virtualThreadScheduler.parallelism`.
+Now for the mechanics behind the overview. The JDK runs a virtual thread by "mounting" it on an ordinary platform thread, called its carrier. The carriers come from a small pool. By default there are as many as you have processor cores, and you can change that with `-Djdk.virtualThreadScheduler.parallelism`.
 
 The trick that makes virtual threads cheap is what happens when one blocks. If it sleeps, waits on a queue or reads from a socket, it unmounts. The carrier is freed and runs some other virtual thread. When the operation is ready to finish, the virtual thread goes back on a carrier, maybe a different one.
 
