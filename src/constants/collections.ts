@@ -87,6 +87,8 @@ export const TAGS = [
   'Wake-on-LAN',
   'Zerotier',
   'VNC',
+  'concurrency',
+  'performance',
 ] as const;
 
 /** adjust this later */
