@@ -1,0 +1,237 @@
+---
+title: Your Virtual-Thread Advice Expired in JDK 24
+description: '"Do not block inside synchronized, use ReentrantLock" was good advice on JDK 21. Since JDK 24 it is mostly wrong, and nothing in your build, your IDE or your logs will tell you.'
+publishDate: 2026-12-22
+updatedDate: 2026-12-22
+heroImage: '@/content/post/_images/2026-12-22-virtual-thread-pinning-jdk24/cars-single-lane-road.jpg'
+heroAlt: 'An aerial view of four cars driving in single file along a narrow one-lane road, with wide brown fields on both sides in warm light.'
+noHero: false
+tags:
+  - JAVA
+  - concurrency
+  - performance
+  - coding
+  - best practices
+category: Article
+toc: true
+draft: true
+---
+
+In my [last post](/blog/2026-11-26-back-to-core-java/) I wrote that I was in the middle of the virtual threads stage of my Java katas. This post comes out of that stage.
+
+If you picked up virtual threads around JDK 21, you probably also picked up a rule: do not block inside `synchronized`, and if you must, use a `ReentrantLock` instead. Articles said it, conference talks said it, and the [official JDK 21 documentation](https://docs.oracle.com/en/java/javase/21/core/virtual-threads.html) said it.
+
+I followed that rule too. Then I ran the classic pinning demo on a current JDK, and it did not pin.
+
+This post walks through the problem first, then the theory behind it, and then what to do on your own JDK. But the bigger lesson is not really about virtual threads. **Concurrency advice is tied to a JDK version, and it can expire without anyone telling you.**
+
+## The Rule Everyone Learned
+
+On JDK 21, this method ties up an operating system thread for as long as the socket read takes:
+
+```java
+synchronized byte[] getData() throws IOException {
+    byte[] buf = ...;
+    int n = socket.getInputStream().read(buf);   // blocks, pinned on JDK 21
+    ...
+}
+```
+
+The recommended fix was to swap the monitor for a `ReentrantLock`:
+
+```java
+private final ReentrantLock lock = new ReentrantLock();
+
+byte[] getData() throws IOException {
+    lock.lock();
+    try {
+        byte[] buf = ...;
+        int n = socket.getInputStream().read(buf);   // unmounts
+        ...
+    } finally {
+        lock.unlock();
+    }
+}
+```
+
+Many libraries did exactly that between 2023 and 2024. Connection pools, logging appenders and HTTP clients all went through the same rewrite.
+
+## The Demo That Stopped Pinning
+
+Here is the experiment. Run it with a single carrier thread, so any pinning is impossible to miss, and start thirty virtual threads that each sleep 100 ms inside `synchronized`. Do it twice: once with a lock per task, and once with one lock shared by all of them.
+
+```java
+import java.util.concurrent.Executors;
+
+public class Locks {
+    static final Object SHARED = new Object();
+
+    static long run(boolean shared) {
+        long start = System.nanoTime();
+        try (var ex = Executors.newVirtualThreadPerTaskExecutor()) {
+            for (int i = 0; i < 30; i++) {
+                ex.submit(() -> {
+                    Object lock = shared ? SHARED : new Object();
+                    synchronized (lock) {
+                        try { Thread.sleep(100); }
+                        catch (InterruptedException e) {
+                            throw new RuntimeException(e);
+                        }
+                    }
+                });
+            }
+        }
+        return (System.nanoTime() - start) / 1_000_000;
+    }
+
+    public static void main(String[] args) {
+        System.out.println("own lock:    " + run(false) + " ms");
+        System.out.println("shared lock: " + run(true) + " ms");
+    }
+}
+```
+
+```bash
+java -Djdk.virtualThreadScheduler.parallelism=1 Locks.java
+```
+
+On JDK 25.0.4 and JDK 26.0.2.1 (Temurin, three runs each, on a 10-core Linux machine) I get:
+
+```
+own lock:    107-112 ms
+shared lock: 3018-3024 ms
+```
+
+Thirty threads slept for 100 ms each, inside `synchronized`, on one carrier, and the whole thing took about 100 ms. On JDK 21 to 23, [JEP 491's description of the old behaviour](https://openjdk.org/jeps/491) says that line should take about three seconds.
+
+And the second line? It takes three seconds and looks exactly like pinning. It is not. Hold that thought.
+
+## Nothing in Your Toolchain Will Tell You
+
+Suppose you upgraded a service from JDK 21 to JDK 25. What would have told you that your rule about `synchronized` had expired?
+
+- **The compiler:** no. Both forms compile as before.
+- **The runtime:** no. Your `ReentrantLock` rewrites still work. They are just not needed any more.
+- **Your old diagnostic flag:** no. `-Djdk.tracePinnedThreads=full` was removed in JDK 24. I ran the demo with it on JDK 25 and 26 and got no trace output and no warning. Anyone following an older article will set the flag, see nothing, and conclude there is no pinning. That is the right answer, for the wrong reason.
+- **Your metrics:** maybe the service got faster, but that tells you little. The same releases also [removed non-generational ZGC](https://openjdk.org/jeps/490) and made [compact object headers](https://openjdk.org/jeps/519) a product feature. Do not credit the pinning fix without evidence.
+
+The only real signals are the release notes and the JEPs. Meanwhile, the old advice lives on in blog posts that rank well.
+
+**So the rule expired, quietly.** To see why, and what replaced it, we need to look at how virtual threads block.
+
+## Carriers, Mounting and Pinning
+
+A virtual thread is a thread run by the JDK rather than by the operating system. The JDK runs it by "mounting" it on an ordinary platform thread, called its carrier. The carriers come from a small pool. By default there are as many as you have processor cores, and you can change that with `-Djdk.virtualThreadScheduler.parallelism`.
+
+The trick that makes virtual threads cheap is what happens when one blocks. If it sleeps, waits on a queue or reads from a socket, it unmounts. The carrier is freed and runs some other virtual thread. When the operation is ready to finish, the virtual thread goes back on a carrier, maybe a different one.
+
+Pinning is the exception. A pinned virtual thread blocks but cannot unmount, so its carrier blocks too. One pinned thread costs you one carrier. If every carrier is pinned, no other virtual thread in the JVM can run until one of them lets go. Pinning does not make a program incorrect, but it can starve it, and in bad cases deadlock it.
+
+## Why `synchronized` Used to Pin
+
+[JEP 444](https://openjdk.org/jeps/444), which made virtual threads final in JDK 21, listed two pinning cases: running code inside a `synchronized` block or method, and running a native method or a foreign function.
+
+The first one is the one everybody met. The cause was an implementation detail: the JVM recorded the carrier, not the virtual thread, as the owner of a monitor. If the virtual thread had unmounted while holding the monitor, the next virtual thread mounted on that carrier would have appeared to own it too, and mutual exclusion would be gone. So the JVM simply refused to unmount. Blocking while trying to enter a contended monitor, and `Object.wait()` inside one, also held on to the carrier.
+
+`ReentrantLock` did not have this problem because it is not a JVM monitor. The `java.util.concurrent` locks are ordinary Java code. When a thread has to wait for one, it parks via `LockSupport.park`, and the JDK made parking a virtual thread unmount it. Ownership is tracked in a Java object, against the virtual thread itself, so unmounting is safe.
+
+Even on JDK 21 the rule was narrower than its slogan. JEP 444 said there was no need to replace `synchronized` blocks that run rarely or only guard in-memory work, and the JDK 21 guide said to replace them where pinning is "both long-lived and frequent". Being inside `synchronized` was never the problem. Blocking inside it was. The damage came from three things together:
+
+1. **Blocking inside the monitor:** I/O, sleep, waiting on a queue.
+2. **For long enough to matter.**
+3. **With enough concurrency that every carrier was held this way.**
+
+On an 8-core box that means eight virtual threads stuck at once. In a service with thousands of requests in flight and a `synchronized` connection pool, that was easy to reach.
+
+## What JEP 491 Changed
+
+[JEP 491, "Synchronize Virtual Threads without Pinning"](https://openjdk.org/jeps/491), shipped in JDK 24. Virtual threads now acquire, hold and release monitors on their own, not through their carrier. Three things that used to pin now unmount:
+
+- blocking while holding a monitor (sleep, I/O, a queue take),
+- blocking while waiting to enter a contended monitor,
+- `Object.wait()`, and its timed variants, inside a monitor.
+
+The JEP is direct about the old advice. Migrating from `synchronized` to `ReentrantLock` "will no longer be necessary", you "need not revert" code you already migrated, and for new code you should choose between the two "based solely upon which best solves the problem at hand".
+
+That is why the own-lock line in the demo takes 100 ms.
+
+### What Still Pins
+
+According to the JEP's own list, these cases still pin:
+
+- **A native frame on the stack:** Java code called back from native code, through JNI or the Foreign Function and Memory API, that then blocks.
+- **Blocking inside a class initialiser** (a `static { }` block).
+- **Resolving a symbolic reference to a class** and blocking while that class loads.
+- **Waiting for a class that another thread is initialising.**
+
+The last case has since improved. [JDK-8369238](https://github.com/openjdk/jdk/pull/27802), which [landed in JDK 26](https://mail-archive.com/loom-dev@openjdk.org/msg00300.html), lets a virtual thread unmount while waiting for another thread's class initialiser "in most cases". The other cases still pin on JDK 26.
+
+I checked two of them. Ten virtual threads on one carrier, each triggering a different class whose static block sleeps 100 ms, took about 1010 ms on JDK 25 and 26: one after another, pinned. JFR recorded ten `jdk.VirtualThreadPinned` events with:
+
+```
+pinnedReason = "VM call to ClinitPin$A0.<clinit> on stack"
+```
+
+A Java callback from C's `qsort`, through the Foreign Function and Memory API, behaved the same way: ten callbacks sleeping 100 ms each took about 1043 ms on one carrier, with `pinnedReason = "Native or VM frame on stack"`.
+
+One more detail: the JDK 24 implementation [covered the default locking mode, not the legacy one](https://github.com/openjdk/jdk/pull/21565). If an old `-XX:LockingMode=1` is lying around in a JDK 24 or 25 startup script, remove it. It is deprecated in 24, and JDK 26 ignores it with a warning.
+
+## Contention Is Not Pinning
+
+Now back to the second line of the demo: thirty threads, one shared lock, three seconds.
+
+Only one thread can hold a lock at a time, so thirty 100 ms holds take three seconds whatever you do. A `ReentrantLock` would take the same three seconds. That is contention: the lock doing its job.
+
+**A fast result proves there is no pinning. A slow result proves nothing by itself.** This is the trap. On JDK 21 your intuition learned that "slow + synchronized = pinning". On JDK 24 and later, that intuition points you at the wrong fix.
+
+## Tell Pinning and Contention Apart
+
+Two cheap checks tell the difference.
+
+**Add carriers.** Pinning gets better with more carriers, contention does not. With parallelism raised from 1 to 10, the class initialiser test fell from 1010 ms to 107 ms. The shared-lock test stayed at 3019 ms.
+
+**Ask JDK Flight Recorder.** It is the tool that replaced `tracePinnedThreads`:
+
+```bash
+java -XX:StartFlightRecording=filename=pin.jfr,settings=profile \
+     -Djdk.virtualThreadScheduler.parallelism=1 Locks.java
+
+jfr print --events jdk.VirtualThreadPinned pin.jfr
+```
+
+`jdk.VirtualThreadPinned` is on by default with a 20 ms threshold, in both the `default` and `profile` settings. Since JDK 24 each event carries the reason and the carrier thread. For the `Locks` run, JFR recorded zero pinned events on both JDKs. **Zero pinned events plus three seconds means the slowness is the lock.**
+
+One gap to know about: on JDK 25 and 26, the `jdk.JavaMonitorEnter` event ("waited for a monitor") recorded nothing for these virtual threads either, even though thirty of them queued on one lock. [An OpenJDK fix from December 2026](https://github.com/openjdk/jdk/pull/34125) adds that event for virtual threads that unmount on monitor contention. Until it ships, JFR shows you pinning more easily than it shows you contention.
+
+## Re-Check the Advice on Every Upgrade
+
+When you move from JDK 21 to 24 or later:
+
+1. **Run a one-carrier test like `Locks`.** If the own-lock case is fast, `synchronized` no longer pins on that JDK.
+2. **Record JFR before and after the upgrade.** `jdk.VirtualThreadPinned` exists on JDK 21 to 23 too, so you can count pinned events under the same load on the old and new JDK and compare stack traces. Whatever is left on the new JDK is probably native frames or class initialisation, and those are the places to look.
+3. **Remove dead flags.** `-Djdk.tracePinnedThreads` and `-XX:LockingMode=1` do nothing useful any more.
+
+The general rule: write down which JDK version a piece of concurrency advice applies to, and check it again on every upgrade. "Avoid X with virtual threads" was really "avoid X with virtual threads on JDK 21 to 23", and the second half fell off the slogan.
+
+## Do Not Rip Out ReentrantLock Either
+
+The opposite overreaction is just as wrong. JEP 491 says you need not revert code you migrated, and [`ReentrantLock`](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/locks/ReentrantLock.html) does things `synchronized` cannot:
+
+- **`tryLock(timeout, unit)`:** give up instead of waiting forever.
+- **`lockInterruptibly()`:** let a waiting thread be interrupted.
+- **`new ReentrantLock(true)`:** a fair lock, first come first served.
+- **`newCondition()`:** several wait sets on one lock, for example "not full" and "not empty" in a bounded buffer.
+
+If you need one of those, keep `ReentrantLock`. If you do not, plain `synchronized` is shorter and harder to get wrong, since you cannot forget the `finally`. The JEP points to _Java Concurrency in Practice_ (section 13.4) for the same rule: use `synchronized` where practical, and the `java.util.concurrent` locks when you need their flexibility.
+
+One piece of the old advice survives on any JDK, because it was never about virtual threads: **keep locks short, and do not do I/O while holding one.** JEP 491 removed pinning. It did not remove contention.
+
+## Know Which JDK Your Advice Is For
+
+This is the kind of thing I went back to Java for. Not the slogan, but knowing why the slogan was true, on which JDK, and how to check it again when the runtime changes under it. If you are the engineer who reviews concurrency code, that is the part you cannot delegate.
+
+_All numbers in this post were measured on a 10-core Linux machine with Temurin JDK 25.0.4 and 26.0.2.1. The JDK 21 behaviour is taken from JEP 444 and JEP 491, not re-measured._
+
+_If you have hit a pinning problem that survived JDK 24, or think I have this the wrong way round, leave a comment below. You can also reach me on [LinkedIn](https://www.linkedin.com/in/marcandreuf) or through the [about page](/about)._
+
+_Cover photo: [Cars on the Road in Between Brown Field](https://www.pexels.com/photo/cars-on-the-road-in-between-brown-field-13519368/) by [Abdelmoughit LAHBABI](https://www.pexels.com/@lahbabi/) on Pexels._
